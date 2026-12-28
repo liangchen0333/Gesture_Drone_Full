@@ -4,7 +4,7 @@
 
 ## 下载完整运行包
 
-**[前往 Releases 下载 Gesture_Drone_Full.zip](https://github.com/liangchen0333/Gesture_Drone_Full/releases/latest)**。GitHub 的 Code → Download ZIP 只下载源码，不包含离线工具和运行资产。
+**[前往 Releases 下载 Gesture_Drone_Full.zip](https://github.com/liangchen0333/Gesture_Drone_Full/releases/tag/offline-v1.0.0)**。GitHub 的 Code → Download ZIP 只下载源码，不包含离线工具和运行资产。
 
 完整运行包约1.27GB，解压约3.75GB，包含Python/Tk、Arduino CLI和ESP32离线工具链、Xilinx XSDB/hw_server运行组件、驱动、板端模型/启动文件/硬件bit、WeAct源码和固件。仅用于Windows 10/11 x64及本项目匹配硬件。
 
