@@ -2,6 +2,10 @@
 
 个人公开仓库，包含历史 TinyCNN 工程及新版 AX7020 Linux 关键点识别、手部跟踪、WeAct Wi-Fi 桥接、统一控制面板。
 
+## 当前CPU版本
+
+当前版本的改动、更新包和使用方法见[CPU_UPDATE.md](CPU_UPDATE.md)。包含最新面板和平移控制，不含PL/跟踪试验。
+
 ## 下载完整运行包
 
 **[前往 Releases 下载 Gesture_Drone_Full.zip](https://github.com/liangchen0333/Gesture_Drone_Full/releases/tag/offline-v1.0.0)**。GitHub 的 Code → Download ZIP 只下载源码，不包含离线工具和运行资产。

@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 FLOAT = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 IMU_PARAMS = ("IMU_ROT_ROLL", "IMU_ROT_PITCH")
 THROTTLE_NAMES = ("FLIGHT_TAKEOFF_THROTTLE", "FLIGHT_HOVER_THROTTLE", "FLIGHT_LAND_THROTTLE", "FLIGHT_THROTTLE_RATE")
+MOTION_NAMES = ("FLIGHT_MOVE_ROLL", "FLIGHT_MOVE_PITCH", "FLIGHT_DIRECTION_RATE", "FLIGHT_POSITION_X_GAIN", "FLIGHT_POSITION_Y_GAIN")
 
 
 def config_path(settings, key):
@@ -52,6 +53,28 @@ def compilation_paths(bundle_root=None):
     finally:
         # Remove only the temporary drive alias created above; no files are deleted.
         subprocess.run([subst, letter + ':', '/D'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+
+
+def usb_identity(port):
+    """Only a device serial is stable enough; USB location and COM number are not."""
+    serial = getattr(port, "serial_number", None)
+    vid, pid = getattr(port, "vid", None), getattr(port, "pid", None)
+    if not serial or vid is None or pid is None:
+        return None
+    return {"vid": vid, "pid": pid, "serial": serial,
+            "interface": getattr(port, "interface", None)}
+
+
+def match_usb_ports(ports, profiles):
+    matches = {}
+    for role, identity in profiles.items():
+        if not isinstance(identity, dict) or not identity.get("serial"):
+            continue
+        candidates = [p.device for p in ports if usb_identity(p) == identity]
+        if len(candidates) == 1:
+            matches[role] = candidates[0]
+    # One USB identity may never silently take two roles.
+    return {r: p for r, p in matches.items() if list(matches.values()).count(p) == 1}
 
 
 def parse_fields(line):
@@ -94,6 +117,26 @@ def throttle_source(source, values, land_seconds):
     source, count = re.subn(r"(?m)^(#define\s+FLIGHT_LAND_MS\s+)\S+.*$", lambda m: m[1] + f"{duration}U", source)
     if count != 1:
         raise ValueError("配置项不是唯一值：FLIGHT_LAND_MS")
+    return source
+
+
+def motion_values(values):
+    result = tuple(float(x) for x in values)
+    if len(result) != 5 or not all(math.isfinite(x) for x in result):
+        raise ValueError("平移参数须为五个有限数值")
+    roll, pitch, rate, xgain, ygain = result
+    if not (0 <= roll <= 100 and 0 <= pitch <= 100 and 0 < rate <= 100 and .1 <= xgain <= 4 and .1 <= ygain <= 4):
+        raise ValueError("平移幅度0–100%，变化率大于0且不超过100%/秒，灵敏度0.1–4倍")
+    return result
+
+
+def motion_source(source, values):
+    for i, (name, value) in enumerate(zip(MOTION_NAMES, motion_values(values))):
+        pattern = r"(?m)^(#define\s+" + name + r"\s+)\S+.*$"
+        converted = value / 100 if i < 3 else value
+        source, count = re.subn(pattern, lambda m: m[1] + f"{converted:.6f}f", source)
+        if count != 1:
+            raise ValueError(f"平移配置项缺失或重复：{name}；请使用含位置比例控制的新固件源码")
     return source
 
 
@@ -218,6 +261,7 @@ class Panel:
         self.imu_loaded = set()
         self.busy = False
         self.closing = False
+        self.exit_requested = False
         self.logger = logging.getLogger("gesture_panel." + str(id(self)))
         (HERE / "logs").mkdir(exist_ok=True)
         handler = RotatingFileHandler(HERE / "logs/session.log", maxBytes=2_000_000, backupCount=1, encoding="utf-8")
@@ -226,6 +270,7 @@ class Panel:
         self.logger.setLevel(logging.INFO)
         self.ports = {role: tk.StringVar(value=self.settings["ports"].get(role, "")) for role in self.links}
         self.port_boxes, self.link_labels = {}, {}
+        self.manual_ports = set()
         self.maintenance = tk.BooleanVar(value=False)
         self.ps_live = tk.BooleanVar(value=False)
         self.activity = tk.StringVar(value="未连接；准备不会自动启用飞行")
@@ -235,8 +280,10 @@ class Panel:
         self.imu_vars = {name: tk.StringVar() for name in IMU_PARAMS}
         self.oil_vars = [tk.StringVar(value=x) for x in ("27", "18", "15", "15")]
         self.land_seconds = tk.StringVar(value="3")
+        self.motion_vars = [tk.StringVar(value=x) for x in ("7", "7", "5", "1.25", "1")]
         self.build_ui()
         self.load_oil()
+        self.load_motion()
         self.refresh_ports()
         root.after(100, self.pump)
         root.after(1000, self.tick)
@@ -252,7 +299,8 @@ class Panel:
         toolbar.pack(fill="x")
         ttk.Button(toolbar, text="① 一键准备：连接＋识别预览＋相机", command=lambda: self.job(self.prepare, self.port_selection())).pack(side="left")
         ttk.Button(toolbar, text="打开摄像头预览", command=self.camera).pack(side="left", padx=8)
-        ttk.Button(toolbar, text="刷新串口", command=self.refresh_ports).pack(side="left")
+        ttk.Button(toolbar, text="刷新/自动匹配", command=self.refresh_ports).pack(side="left")
+        ttk.Button(toolbar, text="记住当前对应", command=self.remember_ports).pack(side="left", padx=5)
         ttk.Button(toolbar, text="初始化 AX7020", command=lambda: self.job(self.initialize_ax, self.maintenance.get(), self.port_selection())).pack(side="right")
         ports_frame = ttk.LabelFrame(outer, text="串口连接（请关闭 Mixly 和旧串口监视器）", padding=8)
         ports_frame.pack(fill="x", pady=8)
@@ -261,6 +309,7 @@ class Panel:
             box = ttk.Combobox(ports_frame, textvariable=self.ports[role], width=12, state="readonly")
             box.grid(row=row, column=1)
             self.port_boxes[role] = box
+            box.bind("<<ComboboxSelected>>", lambda event, r=role: self.manual_ports.add(r))
             ttk.Button(ports_frame, text="连接", command=lambda r=role: self.job(self.connect, r, self.port_selection())).grid(row=row, column=2, padx=5)
             ttk.Button(ports_frame, text="断开", command=lambda r=role: self.job(self.disconnect, r)).grid(row=row, column=3)
             label = ttk.Label(ports_frame, text="未连接")
@@ -287,15 +336,22 @@ class Panel:
         notebook.pack(fill="x")
         oil = ttk.Frame(notebook, padding=10)
         imu = ttk.Frame(notebook, padding=10)
-        notebook.add(oil, text="油门调参 / 烧录 WeAct")
+        notebook.add(oil, text="油门 / 平移调参 / 烧录 WeAct")
         notebook.add(imu, text="飞控姿态 / IMU 在线调参")
         for i, text in enumerate(("上升 %", "悬停 %", "下降 %", "变化率 %/秒")):
             ttk.Label(oil, text=text).grid(row=0, column=i * 2, padx=(0, 4))
             ttk.Entry(oil, textvariable=self.oil_vars[i], width=8).grid(row=0, column=i * 2 + 1, padx=(0, 12))
         ttk.Label(oil, text="缓降时长 秒").grid(row=1, column=0, sticky="w", pady=10)
         ttk.Spinbox(oil, textvariable=self.land_seconds, from_=.1, to=60, increment=.5, width=8).grid(row=1, column=1, sticky="w")
-        ttk.Button(oil, text="编译并烧录 WeAct", command=lambda: self.job(self.flash_weact, [v.get() for v in self.oil_vars], self.land_seconds.get(), self.maintenance.get(), self.port_selection())).grid(row=1, column=2, columnspan=4, sticky="w", padx=8, pady=10)
+        ttk.Button(oil, text="编译并烧录 WeAct", command=lambda: self.job(self.flash_weact, [v.get() for v in self.oil_vars], self.land_seconds.get(), self.maintenance.get(), self.port_selection(), [v.get() for v in self.motion_vars])).grid(row=1, column=2, columnspan=4, sticky="w", padx=8, pady=10)
         ttk.Label(oil, text="缓降时长从进入LAND起算，结束后锁机。所有编辑值均须编译烧录后生效；不会自动ENABLE。", wraplength=900).grid(row=2, column=0, columnspan=8, sticky="w")
+        for i, text in enumerate(("左右最大幅度 %", "前后最大幅度 %", "方向变化 %/秒")):
+            ttk.Label(oil, text=text).grid(row=3, column=i*2, sticky="w", pady=(10, 3))
+            ttk.Entry(oil, textvariable=self.motion_vars[i], width=8).grid(row=3, column=i*2+1, padx=(0, 12))
+        for i, text in enumerate(("横向灵敏度 倍", "纵向灵敏度 倍")):
+            ttk.Label(oil, text=text).grid(row=4, column=i*2, sticky="w", pady=3)
+            ttk.Entry(oil, textvariable=self.motion_vars[i+3], width=8).grid(row=4, column=i*2+1, padx=(0, 12))
+        ttk.Label(oil, text="平移幅度是摇杆控制量，非米/秒；灵敏度越大，同样手部偏移响应越强。斜向按比例限幅。修改后点上方编译并烧录。", wraplength=900).grid(row=5, column=0, columnspan=8, sticky="w", pady=(3, 0))
         ttk.Label(imu, textvariable=self.attitude).grid(row=0, column=0, columnspan=5, sticky="w")
         for row, name in enumerate(IMU_PARAMS, 1):
             ttk.Label(imu, text=name + "（弧度）").grid(row=row, column=0, sticky="w", pady=3)
@@ -328,6 +384,20 @@ class Panel:
             self.land_seconds.set(f"{duration / 1000:g}")
         except (OSError, TypeError, ValueError):
             self.emit("面板", "无法读取本地配置，暂用27/18/15/15，缓降3秒；请检查工程路径")
+
+    def load_motion(self):
+        try:
+            source = (config_path(self.settings, "weact_sketch") / "flight_config.h").read_text(encoding="utf-8")
+            values = []
+            for i, name in enumerate(MOTION_NAMES):
+                match = re.search(r"#define\s+" + name + r"\s+(" + FLOAT + r")f?", source)
+                if match is None:
+                    raise ValueError(name)
+                values.append(float(match[1]) * (100 if i < 3 else 1))
+            for variable, value in zip(self.motion_vars, motion_values(values)):
+                variable.set(f"{value:g}")
+        except (OSError, TypeError, ValueError):
+            self.emit("面板", "平移参数未能从源码完整读取，暂显示7/7/5%、灵敏度1.25/1倍；烧录前请检查是否为位置比例控制新源码")
 
     def emit(self, role, line):
         self.logger.info("[%s] %s", role, line)
@@ -386,13 +456,17 @@ class Panel:
             status = dict(self.status)
             age = time.monotonic() - self.status_at
         if status:
-            self.flight_status.set("  ".join(f"{k}={status.get(k, '?')}" for k in ("state", "wifi", "hb", "armed", "action", "ax_age")) + ("  [状态已过期]" if age > 3 else ""))
+            disconnected = not self.links["WeAct"].connected
+            prefix = "历史状态（串口已断开）：" if disconnected else ""
+            self.flight_status.set(prefix + "  ".join(f"{k}={status.get(k, '?')}" for k in ("state", "wifi", "hb", "armed", "action", "ax_age")) + ("  [状态已过期，无法确认当前锁机状态]" if disconnected or age > 3 or status.get("hb") != "1" else ""))
         for role, label in self.link_labels.items():
             label.configure(text="已连接" if self.links[role].connected else "未连接")
         if not self.closing:
             self.root.after(100, self.pump)
 
     def job(self, function, *args):
+        if self.exit_requested:
+            return
         if self.busy:
             self.emit("面板", "请等待当前任务完成；急停按钮仍可直接使用")
             return
@@ -423,7 +497,57 @@ class Panel:
         values = [p.device for p in ports]
         for box in self.port_boxes.values():
             box.configure(values=values)
-        self.port_description.configure(text="；".join(f"{p.device}: {p.description}" for p in ports) or "未检测到串口")
+        matches = match_usb_ports(ports, self.settings.get("usb_devices", {}))
+        protected = {r for r, link in self.links.items() if link.connected} | self.manual_ports
+        reserved = {self.ports[r].get() for r in protected}
+        for role in self.settings.get("usb_devices", {}):
+            if role in self.ports and role not in protected and role not in matches:
+                self.ports[role].set("")
+        applied = []
+        for role, port in matches.items():
+            if role not in self.ports or role in protected or port in reserved:
+                continue
+            for other in self.ports:
+                if other != role and other not in protected and self.ports[other].get() == port:
+                    self.ports[other].set("")
+            self.ports[role].set(port)
+            applied.append(role + "=" + port)
+        detail = "；".join(f"{p.device}: {p.description}" for p in ports) or "未检测到串口"
+        hint = "自动匹配：" + "，".join(applied) if applied else "首次请选好各设备，再点“记住当前对应”；无法唯一匹配时不猜测"
+        self.port_description.configure(text=hint + "\n" + detail)
+
+    def remember_ports(self):
+        if self.busy:
+            self.emit("面板", "请等待当前任务完成再记住设备")
+            return
+        try:
+            selection = self.port_selection()
+            self.validate_selection(selection)
+            ports = list(self.list_ports())
+            profiles = dict(self.settings.get("usb_devices", {}))
+            learned = []
+            for role, selected in selection.items():
+                candidates = [p for p in ports if p.device == selected]
+                if len(candidates) != 1:
+                    continue
+                identity = usb_identity(candidates[0])
+                if identity is None or sum(usb_identity(p) == identity for p in ports) != 1:
+                    self.emit("面板", role + "缺少唯一USB序列号，保留手动选择")
+                    continue
+                profiles[role] = identity
+                learned.append(role)
+            if any(list(profiles.values()).count(value) > 1 for value in profiles.values()):
+                raise ValueError("同一USB设备不能记为两个角色，请先核对当前对应")
+            if not learned:
+                raise ValueError("没有可记住的唯一USB设备；请检查接线并选择对应串口")
+            updated = dict(self.settings, usb_devices=profiles, ports=selection)
+            atomic_text(HERE / "settings.json", json.dumps(updated, ensure_ascii=False, indent=2))
+            self.settings.update(updated)
+            self.manual_ports.clear()
+            self.refresh_ports()
+            self.emit("面板", "已记住：" + "、".join(learned) + "；以后换COM号会自动匹配。检测不会打开串口或发送命令")
+        except Exception as error:
+            self.emit("错误", str(error))
 
     def connect(self, role, selection=None):
         selection = selection or self.settings["ports"]
@@ -651,9 +775,10 @@ class Panel:
             self.run_process([mapped(config_path(self.settings, "arduino_cli")), "--config-file", mapped(config_path(self.settings, "arduino_config")), "compile",
                               "--fqbn", "esp32:esp32:esp32c3:CDCOnBoot=cdc", "--build-path", mapped(build), mapped(sketch)], env=env)
 
-    def flash_weact(self, values, land_seconds, maintenance, selection):
+    def flash_weact(self, values, land_seconds, maintenance, selection, motion=None):
         values = throttle_values(values)
         duration = landing_ms(land_seconds)
+        motion = motion_values(motion) if motion is not None else None
         self.require_maintenance(maintenance)
         self.validate_selection(selection)
         self.settings["ports"].update(selection)
@@ -662,12 +787,16 @@ class Panel:
         sketch = config_path(self.settings, "weact_sketch")
         config = sketch / "flight_config.h"
         source = throttle_source(config.read_text(encoding="utf-8"), values, land_seconds)
+        if motion is not None:
+            source = motion_source(source, motion)
         atomic_text(config, source)
         build = self.project / "build_support/weact_low_throttle"
         profile_path = self.project / "results/weact_throttle_profile.json"
         profile = {"target_percent": dict(zip(("takeoff", "hover", "land"), values[:3])),
                    "ramp_percent_per_second": values[3], "land_duration_ms": duration, "compiled": False, "uploaded": False,
                    "config_path": str(config), "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}
+        if motion is not None:
+            profile["translation"] = dict(zip(("roll_max_percent", "pitch_max_percent", "rate_percent_per_second", "x_gain", "y_gain"), motion))
         atomic_text(profile_path, json.dumps(profile, indent=2))
         self.compile_weact(sketch, build)
         binary = build / "GestureFlightBridge.ino.bin"
@@ -691,6 +820,8 @@ class Panel:
         self.emit("面板", "烧录及启动确认完成；识别保持停止，不自动ENABLE")
 
     def tick(self):
+        if self.exit_requested:
+            return
         if not self.busy and self.links["WeAct"].connected:
             try:
                 self.links["WeAct"].send("STATUS")
@@ -705,26 +836,40 @@ class Panel:
             self.root.after(1000, self.tick)
 
     def on_close(self):
-        if self.busy:
-            messagebox.showinfo("任务进行中", "请等待当前任务完成后再关闭面板")
+        if self.exit_requested or self.closing:
             return
-        if self.mode == "control":
-            with self.lock:
-                disarmed = self.status.get("armed") == "0" and time.monotonic() - self.status_at < 3
-            if self.status.get("armed") == "1" or (not disarmed and not self.maintenance.get()):
-                messagebox.showwarning("请先落地停机", "停止识别会触发原失联锁机。请先用握拳缓降落地，或必要时使用STOP急停，再关闭面板。")
-                return
+        with self.lock:
+            status, age = dict(self.status), time.monotonic() - self.status_at
+        confirmed_disarmed = (self.links["WeAct"].connected and age < 3 and
+                              status.get("wifi") == "1" and status.get("hb") == "1" and
+                              status.get("armed") == "0")
+        uncertain_control = self.mode == "control" and not (confirmed_disarmed or self.maintenance.get())
+        was_busy = self.busy
+        reasons = []
+        if was_busy:
+            reasons.append("仍有后台任务未完成，退出可能导致任务不完整。")
+        if uncertain_control:
+            reasons.append("无法确认无人机已停机（可能是状态过期、断线或仍已解锁）。请先落地并停机。退出不保证电机停止；停止控制也可能触发失联锁机。")
+        if reasons and not messagebox.askyesno("确认退出面板", "\n\n".join(reasons) + "\n\n仍要退出电脑面板吗？", default="no", parent=self.root):
+            return
+        # On uncertain flight state, close the PC panel only. Do not inject a
+        # Ctrl+C/disarm/reset into a possibly flying vehicle just to close a UI.
+        stop_board = not was_busy and not uncertain_control
+        self.exit_requested = True
         self.busy = True
+        self.ps_live.set(False)
+        self.activity.set("正在关闭面板……")
         def finish():
-            try:
-                if self.mode is not None:
+            if stop_board and self.mode is not None and self.links["AX7020"].connected:
+                try:
                     self.stop_ax(force=True)
-            except Exception as error:
-                self.emit("错误", "未确认AX退出：" + str(error))
-                self.events.put(("done", "关闭未完成，请检查AX7020连接"))
-                return
+                except Exception as error:
+                    self.emit("错误", "退出面板；未确认AX程序停止：" + str(error))
             for link in self.links.values():
-                link.close()
+                try:
+                    link.close()
+                except Exception as error:
+                    self.emit("错误", "关闭串口失败：" + str(error))
             self.events.put(("close",))
         threading.Thread(target=finish, daemon=True).start()
 
